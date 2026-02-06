@@ -27,6 +27,7 @@
  * 
  * @module github
  * @version 2.4.0
+ * @author Sharique Chaudhary
  */
 
 // Node.js built-in modules for executing shell commands and file operations
@@ -41,9 +42,7 @@ const execAsync = promisify(exec);
 // Enhanced configuration constants
 const DEFAULT_TIMEOUT = 60000; // 60 seconds for complex operations
 const VALIDATION_TIMEOUT = 10000; // 10 seconds for validation checks
-const MAX_LOG_ENTRIES = 100; // Increased for better debugging
 const COMMAND_RETRY_COUNT = 3; // Retry failed operations
-const BATCH_SIZE = 50; // For batch operations
 
 // Enhanced return type for all Git operations with advanced metadata
 export interface GitOperationResult {
@@ -72,6 +71,44 @@ export interface GitOperationResult {
 // === UTILITY FUNCTIONS ===
 
 /**
+ * Sanitizes file paths and names to prevent injection attacks
+ * @param input - User input to sanitize
+ * @returns Sanitized string safe for command execution
+ */
+function sanitizeInput(input: string): string {
+  // Remove or escape potentially dangerous characters
+  return input
+    .replace(/[;&|`$(){}\\[\\]<>]/g, '') // Remove shell special characters
+    .replace(/\\.\\./g, '') // Prevent directory traversal
+    .trim();
+}
+
+/**
+ * Validates git branch or tag name according to Git naming rules
+ * @param name - Branch or tag name to validate
+ * @returns boolean - true if valid
+ */
+
+function isValidGitReference(name: string): boolean {
+  if (!name || name.length === 0) return false;
+  if (name.length > 255) return false; // Git reference max length
+
+  // Git reference name restrictions
+  const invalidPatterns = [
+    /^\./,         // Cannot start with dot
+    /\.\./, // Cannot contain double dots
+    /[\x00-\x1f\x7f~^:\?\*\[]/,  // Cannot contain control chars and special chars
+    /\.$/,         // Cannot end with dot
+    /@\{/,         // Cannot contain @{
+    /\/\//,        // Cannot contain double slashes
+    /^\//,         // Cannot start with slash
+    /\/$/          // Cannot end with slash
+  ];
+
+  return !invalidPatterns.some(pattern => pattern.test(name));
+}
+
+/**
  * Executes git commands safely with enhanced error handling and timeout protection
  * @param command - The git command to execute
  * @param cwd - Working directory (defaults to current directory)
@@ -79,35 +116,57 @@ export interface GitOperationResult {
  * @returns Promise with stdout and stderr
  */
 async function executeGitCommand(
-  command: string, 
-  cwd?: string, 
-  timeout: number = DEFAULT_TIMEOUT
+  command: string,
+  cwd?: string,
+  timeout: number = DEFAULT_TIMEOUT,
+  retries: number = 0
 ): Promise<{ stdout: string; stderr: string }> {
   const startTime = Date.now();
-  
+
   try {
     // Sanitize command to prevent injection attacks
     if (!command.startsWith('git ')) {
       throw new Error('Invalid command: Only git commands are allowed');
     }
-    
-    const result = await execAsync(command, { 
+
+    // Limit command length to prevent DoS
+    if (command.length > 10000) {
+      throw new Error('Command too long');
+    }
+
+    const result = await execAsync(command, {
       cwd: cwd || process.cwd(),
       encoding: 'utf8',
       timeout,
+      maxBuffer: 10 * 1024 * 1024, // 10MB max buffer to prevent memory issues
       env: { ...process.env, LANG: 'en_US.UTF-8' } // Ensure consistent output
     });
-    
+
     const duration = Date.now() - startTime;
     console.error(`[GIT-CMD] ${command} | ${duration}ms | ${cwd || 'cwd'}`);
-    
+
     return result;
   } catch (error: any) {
     const duration = Date.now() - startTime;
-    
+
+    // Retry logic for transient network errors
+    if (retries < COMMAND_RETRY_COUNT) {
+      const shouldRetry =
+        error.code === 'ETIMEDOUT' ||
+        error.message?.includes('Could not resolve hostname') ||
+        error.message?.includes('Connection reset') ||
+        error.message?.includes('Connection timed out');
+
+      if (shouldRetry) {
+        console.error(`[GIT-RETRY] Attempt ${retries + 1}/${COMMAND_RETRY_COUNT} for: ${command}`);
+        await new Promise(resolve => setTimeout(resolve, 1000 * (retries + 1))); // Exponential backoff
+        return executeGitCommand(command, cwd, timeout, retries + 1);
+      }
+    }
+
     // Enhanced error messaging based on common Git scenarios
     let errorMessage = error.message;
-    
+
     if (error.code === 'ETIMEDOUT') {
       errorMessage = `Git command timed out after ${timeout}ms. Try with smaller scope or check network connectivity.`;
     } else if (error.stderr?.includes('not a git repository')) {
@@ -127,9 +186,9 @@ async function executeGitCommand(
     } else if (error.stderr?.includes('Could not resolve hostname')) {
       errorMessage = 'Network error: Could not resolve hostname. Check your internet connection.';
     }
-    
+
     console.error(`[GIT-ERROR] ${command} | ${duration}ms | ${errorMessage}`);
-    
+
     // Create a proper error object with additional properties
     const gitError = new Error(errorMessage) as any;
     gitError.stderr = error.stderr;
@@ -147,13 +206,13 @@ async function executeGitCommand(
 async function isGitRepository(dir?: string): Promise<boolean> {
   try {
     const workingDir = dir || process.cwd();
-    
+
     // Check if directory exists
     if (!fs.existsSync(workingDir)) {
       return false;
     }
-    
-    await execAsync('git rev-parse --git-dir', { 
+
+    await execAsync('git rev-parse --git-dir', {
       cwd: workingDir,
       timeout: VALIDATION_TIMEOUT
     });
@@ -180,7 +239,7 @@ function createResponse(
   startTime: number = Date.now()
 ): GitOperationResult {
   const duration = Date.now() - startTime;
-  
+
   return {
     content: [{
       type: "text",
@@ -206,7 +265,7 @@ function createResponse(
 export async function gitAddAll(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       return createResponse('git-add-all', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
@@ -219,16 +278,16 @@ export async function gitAddAll(directory?: string): Promise<GitOperationResult>
     }
 
     const result = await executeGitCommand('git add .', workingDir);
-    
+
     // Get summary of what was added (use diff --cached instead of status --cached)
     try {
       const statusAfter = await executeGitCommand('git diff --cached --name-status', workingDir);
       const addedFiles = statusAfter.stdout.trim().split('\n').filter(line => line.trim()).length;
-      
-      const message = addedFiles > 0 
+
+      const message = addedFiles > 0
         ? `✅ Successfully added ${addedFiles} file(s) to staging area.\n\nStaged files:\n${statusAfter.stdout || 'All modified files staged.'}`
         : `✅ All files added to staging area successfully.`;
-      
+
       return createResponse('git-add-all', message, false, workingDir, startTime);
     } catch {
       // Fallback if diff command fails
@@ -243,28 +302,28 @@ export async function gitAddAll(directory?: string): Promise<GitOperationResult>
 export async function gitAdd(files: string[], directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-add', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     if (!files || files.length === 0) {
-      throw new Error("No files specified to add");
+      return createResponse('git-add', 'Error: No files specified to add.', true, workingDir, startTime);
     }
 
     // Check if files exist
     for (const file of files) {
       const filePath = path.resolve(workingDir, file);
       if (!fs.existsSync(filePath)) {
-        throw new Error(`File does not exist: ${file}`);
+        return createResponse('git-add', `Error: File does not exist: ${file}`, true, workingDir, startTime);
       }
     }
 
     // Quote each file path to handle spaces and special characters
     const quotedFiles = files.map(file => `"${file}"`).join(' ');
     const result = await executeGitCommand(`git add ${quotedFiles}`, workingDir);
-    
+
     return createResponse('git-add', `✅ Successfully added files to staging area: ${files.join(', ')}\n${result.stdout || 'Files staged successfully.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-add', `Error: ${error.message}`, true, workingDir, startTime);
@@ -275,14 +334,14 @@ export async function gitAdd(files: string[], directory?: string): Promise<GitOp
 export async function gitRemove(file: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-remove', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const result = await executeGitCommand(`git reset HEAD "${file}"`, workingDir);
-    
+
     return createResponse('git-remove', `✅ Successfully removed file from staging area: ${file}\n${result.stdout || 'File unstaged successfully.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remove', `Error: ${error.message}`, true, workingDir, startTime);
@@ -293,14 +352,14 @@ export async function gitRemove(file: string, directory?: string): Promise<GitOp
 export async function gitRemoveAll(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-remove-all', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const result = await executeGitCommand('git reset HEAD .', workingDir);
-    
+
     return createResponse('git-remove-all', `✅ Successfully removed all files from staging area.\n${result.stdout || 'All files unstaged successfully.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remove-all', `Error: ${error.message}`, true, workingDir, startTime);
@@ -313,7 +372,7 @@ export async function gitRemoveAll(directory?: string): Promise<GitOperationResu
 export async function gitStatus(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       throw new Error("Not a git repository");
@@ -322,11 +381,11 @@ export async function gitStatus(directory?: string): Promise<GitOperationResult>
     // Get repository context
     const currentDir = path.basename(workingDir);
     let contextInfo = `📁 Directory: ${currentDir}\n`;
-    
+
     try {
       const remoteResult = await executeGitCommand('git remote get-url origin', workingDir);
       contextInfo += `🔗 Remote: ${remoteResult.stdout.trim()}\n`;
-      
+
       const branchResult = await executeGitCommand('git branch --show-current', workingDir);
       contextInfo += `🌿 Branch: ${branchResult.stdout.trim()}\n\n`;
     } catch {
@@ -334,12 +393,12 @@ export async function gitStatus(directory?: string): Promise<GitOperationResult>
     }
 
     const result = await executeGitCommand('git status --porcelain', workingDir);
-    
+
     let statusText = contextInfo + "✅ Repository is clean (no changes)";
     if (result.stdout.trim()) {
       statusText = contextInfo + `📊 Current repository status:\n${result.stdout}`;
     }
-    
+
     return createResponse('git-status', statusText, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-status', `Error: ${error.message}`, true, workingDir, startTime);
@@ -352,7 +411,7 @@ export async function gitStatus(directory?: string): Promise<GitOperationResult>
 export async function gitCommit(message: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       return createResponse('git-commit', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
@@ -360,6 +419,11 @@ export async function gitCommit(message: string, directory?: string): Promise<Gi
 
     if (!message || message.trim() === '') {
       return createResponse('git-commit', 'Error: Commit message cannot be empty.', true, workingDir, startTime);
+    }
+
+    // Validate commit message length
+    if (message.length > 10000) {
+      return createResponse('git-commit', 'Error: Commit message is too long (max 10000 characters).', true, workingDir, startTime);
     }
 
     // Check if there are staged changes
@@ -375,10 +439,10 @@ export async function gitCommit(message: string, directory?: string): Promise<Gi
     // Escape the commit message properly
     const escapedMessage = message.replace(/"/g, '\\"').replace(/`/g, '\\`').replace(/\$/g, '\\$');
     const result = await executeGitCommand(`git commit -m "${escapedMessage}"`, workingDir);
-    
+
     const message_output = `✅ Successfully committed ${fileCount} file(s) with message: "${message}"\n\n📝 Commit details:\n${result.stdout}\n\n📁 Files committed:\n${stagedFiles.stdout}`;
     return createResponse('git-commit', message_output, false, workingDir, startTime);
-    
+
   } catch (error: any) {
     const errorMsg = error.stderr || error.message || 'Unknown error during commit';
     return createResponse('git-commit', `Error: ${errorMsg}`, true, workingDir, startTime);
@@ -389,7 +453,7 @@ export async function gitCommit(message: string, directory?: string): Promise<Gi
 export async function gitPush(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       return createResponse('git-push', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
@@ -397,7 +461,7 @@ export async function gitPush(directory?: string): Promise<GitOperationResult> {
 
     // Get current working directory info for safety
     const currentDir = path.basename(workingDir);
-    
+
     // Check remote URL for safety
     let remoteInfo = '';
     try {
@@ -425,13 +489,13 @@ export async function gitPush(directory?: string): Promise<GitOperationResult> {
     const confirmationInfo = `📁 Directory: ${currentDir}\n🔗 Remote: ${remoteInfo}\n🌿 Branch: ${currentBranch}\n\n`;
 
     const result = await executeGitCommand('git push', workingDir, 60000); // Longer timeout for push
-    
+
     const message_output = `🚀 Successfully pushed changes to remote repository.\n\n${confirmationInfo}${result.stdout || result.stderr || 'Push completed successfully.'}`;
     return createResponse('git-push', message_output, false, workingDir, startTime);
-    
+
   } catch (error: any) {
     let errorMsg = error.stderr || error.message || 'Unknown error during push';
-    
+
     // Provide helpful suggestions for common push errors
     if (errorMsg.includes('rejected')) {
       errorMsg += '\n\n💡 Suggestion: Pull the latest changes first with "git pull" or use force push if you\'re sure.';
@@ -444,7 +508,7 @@ export async function gitPush(directory?: string): Promise<GitOperationResult> {
     } else if (errorMsg.includes('Permission denied')) {
       errorMsg += '\n\n💡 Suggestions:\n- Verify SSH key setup: ssh -T git@github.com\n- Check repository access permissions\n- Ensure you have push access to the repository';
     }
-    
+
     return createResponse('git-push', `❌ Error: ${errorMsg}`, true, workingDir, startTime);
   }
 }
@@ -453,14 +517,14 @@ export async function gitPush(directory?: string): Promise<GitOperationResult> {
 export async function gitPull(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       throw new Error("Not a git repository");
     }
 
     const result = await executeGitCommand('git pull', workingDir);
-    
+
     return createResponse('git-pull', `✅ Successfully pulled changes from remote repository.\n${result.stdout || 'Already up to date.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-pull', `Error: ${error.message}`, true, workingDir, startTime);
@@ -473,19 +537,25 @@ export async function gitPull(directory?: string): Promise<GitOperationResult> {
 export async function gitBranch(branchName?: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-branch', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
-    const command = branchName ? `git branch "${branchName}"` : 'git branch -a';
+    // Validate branch name if provided
+    if (branchName && !isValidGitReference(branchName)) {
+      return createResponse('git-branch', `Error: Invalid branch name "${branchName}". Branch names cannot contain special characters like .., ~, ^, :, ?, *, [, \\, or start/end with /.`, true, workingDir, startTime);
+    }
+
+    const sanitizedBranch = branchName ? sanitizeInput(branchName) : undefined;
+    const command = sanitizedBranch ? `git branch "${sanitizedBranch}"` : 'git branch -a';
     const result = await executeGitCommand(command, workingDir);
-    
-    const message = branchName 
+
+    const message = branchName
       ? `✅ Successfully created branch: ${branchName}`
       : `🌿 Available branches:\n${result.stdout}`;
-    
+
     return createResponse('git-branch', message, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-branch', `Error: ${error.message}`, true, workingDir, startTime);
@@ -496,22 +566,32 @@ export async function gitBranch(branchName?: string, directory?: string): Promis
 export async function gitCheckout(branchName: string, createNew: boolean = false, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-checkout', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
-    const command = createNew 
-      ? `git checkout -b "${branchName}"` 
-      : `git checkout "${branchName}"`;
-    
+    if (!branchName || branchName.trim() === '') {
+      return createResponse('git-checkout', 'Error: Branch name cannot be empty.', true, workingDir, startTime);
+    }
+
+    // Validate branch name
+    if (!isValidGitReference(branchName)) {
+      return createResponse('git-checkout', `Error: Invalid branch name "${branchName}". Branch names cannot contain special characters like .., ~, ^, :, ?, *, [, \\, or start/end with /.`, true, workingDir, startTime);
+    }
+
+    const sanitizedBranch = sanitizeInput(branchName);
+    const command = createNew
+      ? `git checkout -b "${sanitizedBranch}"`
+      : `git checkout "${sanitizedBranch}"`;
+
     const result = await executeGitCommand(command, workingDir);
-    
+
     const message = createNew
       ? `✅ Successfully created and switched to branch: ${branchName}`
       : `✅ Successfully switched to branch: ${branchName}`;
-    
+
     return createResponse('git-checkout', `${message}\n${result.stdout || result.stderr || ''}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-checkout', `Error: ${error.message}`, true, workingDir, startTime);
@@ -524,14 +604,14 @@ export async function gitCheckout(branchName: string, createNew: boolean = false
 export async function gitLog(maxCount: number = 10, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-log', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const result = await executeGitCommand(`git log --oneline -${maxCount}`, workingDir);
-    
+
     return createResponse('git-log', result.stdout || "📝 No commits found", false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-log', `Error: ${error.message}`, true, workingDir, startTime);
@@ -542,15 +622,15 @@ export async function gitLog(maxCount: number = 10, directory?: string): Promise
 export async function gitDiff(target?: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-diff', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const command = target ? `git diff ${target}` : 'git diff';
     const result = await executeGitCommand(command, workingDir);
-    
+
     return createResponse('git-diff', result.stdout || "📄 No differences found", false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-diff', `Error: ${error.message}`, true, workingDir, startTime);
@@ -563,15 +643,15 @@ export async function gitDiff(target?: string, directory?: string): Promise<GitO
 export async function gitStash(message?: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-stash', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const command = message ? `git stash push -m "${message}"` : 'git stash';
     const result = await executeGitCommand(command, workingDir);
-    
+
     return createResponse('git-stash', `💾 Successfully stashed changes.\n${result.stdout || 'Changes stashed successfully.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-stash', `Error: ${error.message}`, true, workingDir, startTime);
@@ -582,14 +662,14 @@ export async function gitStash(message?: string, directory?: string): Promise<Gi
 export async function gitStashPop(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error("Not a git repository");
+      return createResponse('git-stash-pop', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
     const result = await executeGitCommand('git stash pop', workingDir);
-    
+
     return createResponse('git-stash-pop', `💾 Successfully applied stash.\n${result.stdout || 'Stash applied successfully.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-stash-pop', `Error: ${error.message}`, true, workingDir, startTime);
@@ -606,7 +686,7 @@ export async function gitReset(
 ): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   // Handle help request
   if (mode === '--help' || mode === '-h') {
     const helpText = `🔄 greset - Git Reset Command
@@ -626,17 +706,17 @@ Examples:
 
 ⚠️  WARNING: --hard mode will destroy uncommitted changes!
 💡 Use --soft to keep your changes staged.`;
-    
+
     return createResponse('git-reset', helpText, false, workingDir, startTime);
   }
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       throw new Error("Not a git repository");
     }
 
     const result = await executeGitCommand(`git reset --${mode} ${target}`, workingDir);
-    
+
     return createResponse('git-reset', `🔄 Successfully reset repository (${mode}) to ${target}.\n${result.stdout || 'Reset completed.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-reset', `Error: ${error.message}`, true, workingDir, startTime);
@@ -649,19 +729,19 @@ Examples:
 export async function gitRemoteList(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error('Current directory is not a Git repository');
+      return createResponse('git-remote-list', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
-    
+
     const result = await executeGitCommand('git remote -v', workingDir);
-    
+
     const remotes = result.stdout.trim();
-    const displayText = remotes 
+    const displayText = remotes
       ? `🔗 Remote repositories:\n${remotes}`
       : '📭 No remote repositories configured.';
-    
+
     return createResponse('git-remote-list', displayText, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remote-list', `Error: ${error.message}`, true, workingDir, startTime);
@@ -672,24 +752,28 @@ export async function gitRemoteList(directory?: string): Promise<GitOperationRes
 export async function gitRemoteAdd(name: string, url: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error('Current directory is not a Git repository');
+      return createResponse('git-remote-add', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
-    
-    if (!name || !url) {
-      throw new Error('Remote name and URL are required');
+
+    if (!name || name.trim() === '' || !url || url.trim() === '') {
+      return createResponse('git-remote-add', 'Error: Remote name and URL are required.', true, workingDir, startTime);
     }
-    
+
     // Validate URL format
-    const urlPattern = /^(https?:\/\/|git@|ssh:\/\/)/;
+    const urlPattern = /^(https?:\/\/|git@|ssh:\/\/|file:\/\/)/;
     if (!urlPattern.test(url)) {
-      throw new Error('Invalid Git URL format. Use HTTPS (https://...) or SSH (git@...) format.');
+      return createResponse('git-remote-add', 'Error: Invalid Git URL format. Use HTTPS (https://...), SSH (git@...), or file:// format.', true, workingDir, startTime);
     }
-    
-    const result = await executeGitCommand(`git remote add "${name}" "${url}"`, workingDir);
-    
+
+    // Sanitize inputs
+    const sanitizedName = sanitizeInput(name);
+    const sanitizedUrl = url.trim(); // URLs should not be sanitized beyond trimming
+
+    const result = await executeGitCommand(`git remote add "${sanitizedName}" "${sanitizedUrl}"`, workingDir);
+
     return createResponse('git-remote-add', `✅ Successfully added remote '${name}' with URL: ${url}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remote-add', `Error: ${error.message}`, true, workingDir, startTime);
@@ -700,18 +784,20 @@ export async function gitRemoteAdd(name: string, url: string, directory?: string
 export async function gitRemoteRemove(name: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error('Current directory is not a Git repository');
+      return createResponse('git-remote-remove', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
-    
-    if (!name) {
-      throw new Error('Remote name is required');
+
+    if (!name || name.trim() === '') {
+      return createResponse('git-remote-remove', 'Error: Remote name is required.', true, workingDir, startTime);
     }
-    
-    const result = await executeGitCommand(`git remote remove "${name}"`, workingDir);
-    
+
+    const sanitizedName = sanitizeInput(name);
+
+    const result = await executeGitCommand(`git remote remove "${sanitizedName}"`, workingDir);
+
     return createResponse('git-remote-remove', `✅ Successfully removed remote '${name}'`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remote-remove', `Error: ${error.message}`, true, workingDir, startTime);
@@ -722,24 +808,27 @@ export async function gitRemoteRemove(name: string, directory?: string): Promise
 export async function gitRemoteSetUrl(name: string, url: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
-      throw new Error('Current directory is not a Git repository');
+      return createResponse('git-remote-set-url', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
-    
-    if (!name || !url) {
-      throw new Error('Remote name and URL are required');
+
+    if (!name || name.trim() === '' || !url || url.trim() === '') {
+      return createResponse('git-remote-set-url', 'Error: Remote name and URL are required.', true, workingDir, startTime);
     }
-    
+
     // Validate URL format
-    const urlPattern = /^(https?:\/\/|git@|ssh:\/\/)/;
+    const urlPattern = /^(https?:\/\/|git@|ssh:\/\/|file:\/\/)/;
     if (!urlPattern.test(url)) {
-      throw new Error('Invalid Git URL format. Use HTTPS (https://...) or SSH (git@...) format.');
+      return createResponse('git-remote-set-url', 'Error: Invalid Git URL format. Use HTTPS (https://...), SSH (git@...), or file:// format.', true, workingDir, startTime);
     }
-    
-    const result = await executeGitCommand(`git remote set-url "${name}" "${url}"`, workingDir);
-    
+
+    const sanitizedName = sanitizeInput(name);
+    const sanitizedUrl = url.trim();
+
+    const result = await executeGitCommand(`git remote set-url "${sanitizedName}" "${sanitizedUrl}"`, workingDir);
+
     return createResponse('git-remote-set-url', `✅ Successfully updated remote '${name}' URL to: ${url}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-remote-set-url', `Error: ${error.message}`, true, workingDir, startTime);
@@ -752,12 +841,12 @@ export async function gitRemoteSetUrl(name: string, url: string, directory?: str
 export async function gitClone(url: string, directory?: string, targetDir?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     const command = targetDir ? `git clone "${url}" "${targetDir}"` : `git clone "${url}"`;
-    
+
     const result = await executeGitCommand(command, workingDir);
-    
+
     return createResponse('git-clone', `✅ Successfully cloned repository from ${url}.\n${result.stdout || result.stderr || 'Clone completed.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-clone', `Error: ${error.message}`, true, workingDir, startTime);
@@ -768,15 +857,15 @@ export async function gitClone(url: string, directory?: string, targetDir?: stri
 export async function gitInit(directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     // Check if already a git repository
     if (await isGitRepository(workingDir)) {
       return createResponse('git-init', '✅ Directory is already a Git repository.', false, workingDir, startTime);
     }
-    
+
     const result = await executeGitCommand('git init', workingDir);
-    
+
     return createResponse('git-init', `🎉 Successfully initialized empty Git repository.\n${result.stdout || result.stderr || 'Repository initialized.'}`, false, workingDir, startTime);
   } catch (error: any) {
     return createResponse('git-init', `Error: ${error.message}`, true, workingDir, startTime);
@@ -795,7 +884,7 @@ export async function gitInit(directory?: string): Promise<GitOperationResult> {
 export async function gitQuickCommit(message: string, directory?: string): Promise<GitOperationResult> {
   const startTime = Date.now();
   const workingDir = directory || process.cwd();
-  
+
   try {
     if (!(await isGitRepository(workingDir))) {
       return createResponse('git-quick-commit', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
@@ -813,13 +902,13 @@ export async function gitQuickCommit(message: string, directory?: string): Promi
 
     // Step 2: Add all changes
     await executeGitCommand('git add .', workingDir);
-    
+
     // Step 3: Commit
     const escapedMessage = message.replace(/"/g, '\\"').replace(/`/g, '\\`').replace(/\$/g, '\\$');
     const commitResult = await executeGitCommand(`git commit -m "${escapedMessage}"`, workingDir);
-    
+
     return createResponse('git-quick-commit', `✅ Quick commit successful!\nMessage: "${message}"\n${commitResult.stdout}`, false, workingDir, startTime);
-    
+
   } catch (error: any) {
     const errorMsg = error.stderr || error.message || 'Unknown error during quick commit';
     return createResponse('git-quick-commit', `Error: ${errorMsg}`, true, workingDir, startTime);
@@ -837,8 +926,13 @@ export async function gitTag(directory?: string, action?: string, tagName?: stri
   const startTime = Date.now();
 
   try {
-    if (!isGitRepository(workingDir)) {
+    if (!(await isGitRepository(workingDir))) {
       return createResponse('git-tag', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
+    }
+
+    // Validate tag name if provided
+    if (tagName && !isValidGitReference(tagName)) {
+      return createResponse('git-tag', `Error: Invalid tag name "${tagName}". Tag names cannot contain special characters like .., ~, ^, :, ?, *, [, \\, or start/end with /.`, true, workingDir, startTime);
     }
 
     let command = 'git tag';
@@ -902,7 +996,7 @@ export async function gitMerge(directory?: string, branch?: string, strategy?: s
   const startTime = Date.now();
 
   try {
-    if (!isGitRepository(workingDir)) {
+    if (!(await isGitRepository(workingDir))) {
       return createResponse('git-merge', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
@@ -937,7 +1031,7 @@ export async function gitMerge(directory?: string, branch?: string, strategy?: s
       if (mergeError.stderr?.includes('CONFLICT')) {
         const conflictFiles = await executeGitCommand('git diff --name-only --diff-filter=U', workingDir);
         const conflicts = conflictFiles.stdout.trim().split('\n').filter(f => f);
-        
+
         let conflictText = `⚠️ Merge conflict detected!\n\n`;
         conflictText += `Conflicted files:\n${conflicts.map(f => `  • ${f}`).join('\n')}\n\n`;
         conflictText += `To resolve:\n`;
@@ -965,7 +1059,7 @@ export async function gitRebase(directory?: string, target?: string, interactive
   const startTime = Date.now();
 
   try {
-    if (!isGitRepository(workingDir)) {
+    if (!(await isGitRepository(workingDir))) {
       return createResponse('git-rebase', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
@@ -990,7 +1084,7 @@ export async function gitRebase(directory?: string, target?: string, interactive
       if (rebaseError.stderr?.includes('CONFLICT')) {
         const conflictFiles = await executeGitCommand('git diff --name-only --diff-filter=U', workingDir);
         const conflicts = conflictFiles.stdout.trim().split('\n').filter(f => f);
-        
+
         let conflictText = `⚠️ Rebase conflict detected!\n\n`;
         conflictText += `Conflicted files:\n${conflicts.map(f => `  • ${f}`).join('\n')}\n\n`;
         conflictText += `To resolve:\n`;
@@ -1018,7 +1112,7 @@ export async function gitCherryPick(directory?: string, commitHash?: string): Pr
   const startTime = Date.now();
 
   try {
-    if (!isGitRepository(workingDir)) {
+    if (!(await isGitRepository(workingDir))) {
       return createResponse('git-cherry-pick', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
@@ -1041,14 +1135,14 @@ export async function gitCherryPick(directory?: string, commitHash?: string): Pr
 
     const cherryPickResult = await executeGitCommand(`git cherry-pick "${commitHash}"`, workingDir);
     const resultText = `🍒 Successfully cherry-picked commit '${commitHash.substring(0, 8)}'.\n\n${cherryPickResult.stdout}`;
-    
+
     return createResponse('git-cherry-pick', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
     if (error.stderr?.includes('CONFLICT')) {
       const conflictFiles = await executeGitCommand('git diff --name-only --diff-filter=U', workingDir);
       const conflicts = conflictFiles.stdout.trim().split('\n').filter(f => f);
-      
+
       let conflictText = `⚠️ Cherry-pick conflict detected!\n\n`;
       conflictText += `Conflicted files:\n${conflicts.map(f => `  • ${f}`).join('\n')}\n\n`;
       conflictText += `To resolve:\n`;
@@ -1073,7 +1167,7 @@ export async function gitBlame(directory?: string, filePath?: string, lineRange?
   const startTime = Date.now();
 
   try {
-    if (!isGitRepository(workingDir)) {
+    if (!(await isGitRepository(workingDir))) {
       return createResponse('git-blame', 'Error: Not a git repository. Run "git init" to initialize.', true, workingDir, startTime);
     }
 
@@ -1094,7 +1188,7 @@ export async function gitBlame(directory?: string, filePath?: string, lineRange?
 
     const blameResult = await executeGitCommand(command, workingDir);
     const resultText = `📝 Blame information for '${filePath}':\n\n${blameResult.stdout}`;
-    
+
     return createResponse('git-blame', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1140,7 +1234,7 @@ export async function gitBisect(directory?: string, action?: string, commit?: st
 
     const bisectResult = await executeGitCommand(command, workingDir);
     resultText = `🔍 Bisect ${action}:\n\n${bisectResult.stdout}`;
-    
+
     return createResponse('git-bisect', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1231,7 +1325,7 @@ export async function gitFlow(directory?: string, message?: string, files?: stri
     if (opts.push && !opts.review) {
       resultText += `💡 Your changes are now live on the remote repository\n`;
     }
-    
+
     return createResponse('git-flow', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1306,7 +1400,7 @@ export async function gitDev(directory?: string, branchName?: string, options?: 
       try {
         resultText += `   Fetching latest changes...\n`;
         await executeGitCommand('git fetch --all', workingDir);
-        
+
         // Try to pull if there's an upstream branch
         try {
           await executeGitCommand('git pull', workingDir);
@@ -1341,7 +1435,7 @@ export async function gitDev(directory?: string, branchName?: string, options?: 
     resultText += `   • Use 'git add .' to stage changes\n`;
     resultText += `   • Use 'git commit -m "message"' to commit\n`;
     resultText += `   • Use 'git push' to share your work\n`;
-    
+
     return createResponse('git-dev', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1392,7 +1486,7 @@ export async function gitSync(directory?: string, options?: { rebase?: boolean; 
       // Check ahead/behind status
       const aheadBehindResult = await executeGitCommand('git rev-list --count --left-right HEAD...@{upstream}', workingDir);
       const [ahead, behind] = aheadBehindResult.stdout.trim().split('\t').map(n => parseInt(n) || 0);
-      
+
       resultText += `📊 Branch Status: ${ahead} ahead, ${behind} behind\n`;
 
       if (behind > 0) {
@@ -1415,7 +1509,7 @@ export async function gitSync(directory?: string, options?: { rebase?: boolean; 
               if (conflictResult.stdout.trim()) {
                 resultText += `📄 Conflicted files:\n${conflictResult.stdout.split('\n').map(f => `   • ${f}`).join('\n')}\n`;
               }
-            } catch {}
+            } catch { }
           } else {
             throw error;
           }
@@ -1461,7 +1555,7 @@ export async function gitSync(directory?: string, options?: { rebase?: boolean; 
     }
 
     resultText += `\n✅ Synchronization completed!\n`;
-    
+
     return createResponse('git-sync', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1526,7 +1620,7 @@ export async function gitRelease(directory?: string, version?: string, options?:
         // Get commits since last tag
         const lastTagResult = await executeGitCommand('git describe --tags --abbrev=0', workingDir);
         const lastTag = lastTagResult.stdout.trim();
-        
+
         if (lastTag) {
           const changelogResult = await executeGitCommand(`git log ${lastTag}..HEAD --pretty=format:"• %s"`, workingDir);
           if (changelogResult.stdout.trim()) {
@@ -1559,7 +1653,7 @@ export async function gitRelease(directory?: string, version?: string, options?:
     if (releaseNotes) {
       resultText += `\n📝 Release Notes:\n${releaseNotes}\n`;
     }
-    
+
     return createResponse('git-release', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
@@ -1599,7 +1693,7 @@ export async function gitClean(directory?: string, options?: { branches?: boolea
         // Get current branch
         const currentBranchResult = await executeGitCommand('git branch --show-current', workingDir);
         const currentBranch = currentBranchResult.stdout.trim();
-        
+
         // Get merged branches (excluding current and main/master)
         const mergedResult = await executeGitCommand('git branch --merged', workingDir);
         const mergedBranches = mergedResult.stdout
@@ -1630,7 +1724,7 @@ export async function gitClean(directory?: string, options?: { branches?: boolea
       try {
         await executeGitCommand('git gc --auto', workingDir);
         resultText += `   ✅ Git garbage collection completed\n`;
-        
+
         if (opts.aggressive) {
           await executeGitCommand('git gc --aggressive --prune=now', workingDir);
           resultText += `   ✅ Aggressive cleanup completed\n`;
@@ -1669,7 +1763,7 @@ export async function gitClean(directory?: string, options?: { branches?: boolea
 
     resultText += `\n✅ Repository cleanup completed!\n`;
     resultText += `💡 Your repository is now optimized and clean\n`;
-    
+
     return createResponse('git-clean', resultText, false, workingDir, startTime);
 
   } catch (error: any) {
