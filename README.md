@@ -4,7 +4,7 @@
 <br />
 🔗 **[View on MCP Registry](https://mcp.so/server/github-mcp-server/Sharique%20Chaudhary)**
 <br />
-📦 **[Available on npm](https://www.npmjs.com/package/@0xshariq/github-mcp-server)**
+📦 **[Available on npm](https://www.npmjs.com/package/@0xshariq/github-mcp-server)**<br/>
 [![Listed on Spark](https://spark.entire.vc/badges/listed.svg)](https://spark.entire.vc/assets/vb-github?utm_source=github&utm_medium=readme)
 [![Install via Spark](https://spark.entire.vc/badges/vb-github/install.svg)](https://spark.entire.vc/assets/vb-github?utm_source=github&utm_medium=readme)
 
