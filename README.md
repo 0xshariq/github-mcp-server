@@ -5,6 +5,8 @@
 🔗 **[View on MCP Registry](https://mcp.so/server/github-mcp-server/Sharique%20Chaudhary)**
 <br />
 📦 **[Available on npm](https://www.npmjs.com/package/@0xshariq/github-mcp-server)**
+[![Listed on Spark](https://spark.entire.vc/badges/listed.svg)](https://spark.entire.vc/assets/vb-github?utm_source=github&utm_medium=readme)
+[![Install via Spark](https://spark.entire.vc/badges/vb-github/install.svg)](https://spark.entire.vc/assets/vb-github?utm_source=github&utm_medium=readme)
 
 A **Model Context Protocol (MCP) server** that provides **29 Git operations + 11 workflow combinations** for AI assistants and developers. This server exposes comprehensive Git repository management through a standardized interface, enabling AI models and developers to safely manage complex version control workflows.
 
